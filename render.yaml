@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: veloce-gp-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: API_ONLY
+        value: "true"
+      - key: ALLOWED_ORIGINS
+        value: https://venerable-churros-26c262.netlify.app
