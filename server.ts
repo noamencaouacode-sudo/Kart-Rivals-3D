@@ -9,25 +9,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const IS_PRODUCTION = process.env.NODE_ENV === 'production';
-// API_ONLY=true : le serveur ne sert que le WebSocket et l'API (front hébergé ailleurs, ex. Netlify).
-const API_ONLY = String(process.env.API_ONLY ?? '').toLowerCase() === 'true';
-// ALLOWED_ORIGINS : liste d'origines séparées par des virgules (ex. https://monsite.netlify.app).
-const ALLOWED_ORIGINS = String(process.env.ALLOWED_ORIGINS ?? '')
-  .split(',')
-  .map((o) => o.trim().replace(/\/+$/, ''))
-  .filter(Boolean);
-
-function isOriginAllowed(origin: string | undefined): boolean {
-  if (ALLOWED_ORIGINS.length === 0) {
-    // Aucune liste : tout est accepté en développement, refusé en production
-    // (sauf les clients sans en-tête Origin, ex. outils de test).
-    return !IS_PRODUCTION || !origin;
-  }
-  if (!origin) return false;
-  return ALLOWED_ORIGINS.includes(origin.replace(/\/+$/, ''));
-}
-const WAIT_DURATION_MS = 20_000;
+const WAIT_DURATION_MS = 40_000;
 const STATE_BROADCAST_INTERVAL_MS = 50; // 20 Hz state sync
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -462,7 +444,7 @@ function addPlayerToRoom(
   safeSend(ws, { type: 'room:joined', playerId, room: serializeRoomState(room) });
   broadcast(room, { type: 'room:state', room: serializeRoomState(room) }, playerId);
 
-  // Full lobby! Start immediately without waiting for the 20s timeout
+  // Full lobby! Start immediately without waiting for the 40s timeout
   if (room.players.size >= room.racerCount) {
     startRoomRace(room);
   }
@@ -473,16 +455,15 @@ async function startServer() {
   const app = express();
   app.use(express.json());
 
-  app.get('/health', (_req, res) => {
-    res.status(200).json({ ok: true });
-  });
+  const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
 
-  // CORS pour l'API quand le front est sur un autre domaine.
-  app.use('/api', (req, res, next) => {
+  app.use((req, res, next) => {
     const origin = req.headers.origin;
-    if (origin && isOriginAllowed(origin)) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
+    if (origin && (allowedOrigins.length === 0 || allowedOrigins.includes(origin))) {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigins.length === 0 ? '*' : origin);
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     }
@@ -493,6 +474,10 @@ async function startServer() {
     next();
   });
 
+  app.get('/health', (_req, res) => {
+    res.json({ ok: true, rooms: rooms.size });
+  });
+
   app.get('/api/multiplayer/rooms', (_req, res) => {
     const publicRooms = Array.from(rooms.values())
       .filter((r) => r.isPublic && r.status === 'waiting')
@@ -501,12 +486,19 @@ async function startServer() {
   });
 
   const server = http.createServer(app);
+  const normalizeOrigin = (o: string) => o.replace(/\/+$/, '');
   const wss = new WebSocketServer({
     server,
     path: '/ws',
     verifyClient: (info: { origin: string; req: http.IncomingMessage }) => {
-      const ok = isOriginAllowed(info.origin || info.req.headers.origin);
-      if (!ok) console.warn(`WebSocket refusé : origine non autorisée (${info.origin || 'aucune'})`);
+      const origin = info.origin || info.req.headers.origin;
+      let ok: boolean;
+      if (allowedOrigins.length === 0) {
+        ok = process.env.NODE_ENV !== 'production' || !origin;
+      } else {
+        ok = !!origin && allowedOrigins.map(normalizeOrigin).includes(normalizeOrigin(origin));
+      }
+      if (!ok) console.warn(`WebSocket refusé : origine non autorisée (${origin || 'aucune'})`);
       return ok;
     },
   });
@@ -666,29 +658,29 @@ async function startServer() {
   });
 
   const distPath = path.resolve(__dirname, 'dist');
-  const isProd = IS_PRODUCTION && fs.existsSync(distPath);
+  const isProd = process.env.NODE_ENV === 'production';
+  const hasDist = fs.existsSync(distPath);
 
-  if (API_ONLY) {
-    // Pas de front servi : seulement /health, /api et /ws.
-    app.get('/', (_req, res) => {
-      res.status(200).send('Veloce GP multiplayer server');
-    });
-  } else if (!isProd) {
+  if (!isProd && process.env.API_ONLY !== 'true') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (hasDist && process.env.API_ONLY !== 'true') {
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
+  } else {
+    app.get('/', (_req, res) => {
+      res.json({ ok: true, service: 'Veloce GP WebSocket server', wsPath: '/ws' });
+    });
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Veloce GP server running on http://0.0.0.0:${PORT} (API_ONLY=${API_ONLY}, origines autorisées: ${ALLOWED_ORIGINS.join(', ') || 'aucune liste'})`);
+    console.log(`Veloce GP server running on http://0.0.0.0:${PORT}`);
   });
 }
 
